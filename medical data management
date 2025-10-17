@@ -1,0 +1,162 @@
+from datetime import datetime, timedelta
+from typing import List, Optional
+import argparse
+
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlmodel import SQLModel, Field as SQLField, create_engine, Session, select
+
+# ------------------ MODELS ------------------
+
+class Patient(SQLModel, table=True):
+    id: Optional[int] = SQLField(default=None, primary_key=True)
+    first_name: str
+    last_name: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+
+class Doctor(SQLModel, table=True):
+    id: Optional[int] = SQLField(default=None, primary_key=True)
+    first_name: str
+    specialization: Optional[str] = None
+
+class Appointment(SQLModel, table=True):
+    id: Optional[int] = SQLField(default=None, primary_key=True)
+    patient_id: int
+    doctor_id: int
+    start_time: datetime
+    end_time: datetime
+    reason: Optional[str] = None
+    status: str = "scheduled"
+
+class Prescription(SQLModel, table=True):
+    id: Optional[int] = SQLField(default=None, primary_key=True)
+    appointment_id: int
+    medicines: str
+    notes: Optional[str] = None
+
+class Bill(SQLModel, table=True):
+    id: Optional[int] = SQLField(default=None, primary_key=True)
+    appointment_id: Optional[int]
+    patient_id: Optional[int]
+    amount: float = 0.0
+    paid: bool = False
+    issued_at: datetime = SQLField(default_factory=datetime.utcnow)
+
+# ------------------ SETUP ------------------
+
+DATABASE_URL = "sqlite:///medical.db"
+engine = create_engine(DATABASE_URL, echo=False)
+app = FastAPI(title="Medical Manager")
+
+def session(): return Session(engine)
+def init_db(): SQLModel.metadata.create_all(engine)
+
+# ------------------ HELPERS ------------------
+
+def conflict(doctor_id, start, end):
+    with session() as s:
+        for ap in s.exec(select(Appointment).where(Appointment.doctor_id == doctor_id)).all():
+            if not (end <= ap.start_time or start >= ap.end_time):
+                return True
+    return False
+
+def seed():
+    with session() as s:
+        if s.exec(select(Patient)).first(): return
+        s.add_all([
+            Patient(first_name="Asha", phone="999"),
+            Patient(first_name="Rahul", phone="888"),
+            Doctor(first_name="Sita", specialization="General"),
+            Doctor(first_name="Mano", specialization="Cardio")
+        ])
+        s.commit()
+        s.add(Appointment(patient_id=1, doctor_id=1,
+                          start_time=datetime.utcnow() + timedelta(hours=2),
+                          end_time=datetime.utcnow() + timedelta(hours=3)))
+        s.add(Bill(appointment_id=1, patient_id=1, amount=500))
+        s.commit()
+
+# ------------------ SCHEMAS ------------------
+
+class PatientIn(BaseModel): first_name: str; last_name: Optional[str] = None
+class DoctorIn(BaseModel): first_name: str; specialization: Optional[str] = None
+class AppointmentIn(BaseModel):
+    patient_id: int; doctor_id: int; start_time: datetime; end_time: datetime
+    reason: Optional[str] = None
+
+# ------------------ API ------------------
+
+@app.post("/patients", response_model=Patient)
+def add_patient(data: PatientIn):
+    with session() as s:
+        p = Patient(**data.dict()); s.add(p); s.commit(); s.refresh(p); return p
+
+@app.get("/patients", response_model=List[Patient])
+def list_patients(q: Optional[str] = Query(None)):
+    with session() as s:
+        stmt = select(Patient)
+        if q: stmt = stmt.where(Patient.first_name.ilike(f"%{q}%"))
+        return s.exec(stmt).all()
+
+@app.post("/doctors", response_model=Doctor)
+def add_doctor(data: DoctorIn):
+    with session() as s:
+        d = Doctor(**data.dict()); s.add(d); s.commit(); s.refresh(d); return d
+
+@app.get("/doctors", response_model=List[Doctor])
+def list_doctors():
+    with session() as s: return s.exec(select(Doctor)).all()
+
+@app.post("/appointments", response_model=Appointment)
+def add_appt(data: AppointmentIn):
+    if data.end_time <= data.start_time: raise HTTPException(400, "Invalid time range")
+    if conflict(data.doctor_id, data.start_time, data.end_time):
+        raise HTTPException(409, "Doctor already booked")
+    with session() as s:
+        if not s.get(Patient, data.patient_id): raise HTTPException(404, "Patient not found")
+        if not s.get(Doctor, data.doctor_id): raise HTTPException(404, "Doctor not found")
+        a = Appointment(**data.dict()); s.add(a); s.commit(); s.refresh(a); return a
+
+@app.get("/appointments", response_model=List[Appointment])
+def list_appts(pid: Optional[int] = None, did: Optional[int] = None):
+    with session() as s:
+        stmt = select(Appointment)
+        if pid: stmt = stmt.where(Appointment.patient_id == pid)
+        if did: stmt = stmt.where(Appointment.doctor_id == did)
+        return s.exec(stmt.order_by(Appointment.start_time)).all()
+
+@app.post("/appointments/{aid}/complete", response_model=Appointment)
+def complete_appt(aid: int):
+    with session() as s:
+        ap = s.get(Appointment, aid)
+        if not ap: raise HTTPException(404, "Not found")
+        ap.status = "completed"; s.add(ap); s.commit(); s.refresh(ap); return ap
+
+@app.post("/appointments/{aid}/auto-bill", response_model=Bill)
+def auto_bill(aid: int, base: float = 300.0, per_medicine: float = 50.0):
+    with session() as s:
+        ap = s.get(Appointment, aid)
+        if not ap: raise HTTPException(404, "Appointment not found")
+        pres = s.exec(select(Prescription).where(Prescription.appointment_id == aid)).all()
+        count = sum(len(p.medicines.split(",")) for p in pres)
+        bill = Bill(appointment_id=aid, patient_id=ap.patient_id, amount=base + count * per_medicine)
+        s.add(bill); s.commit(); s.refresh(bill); return bill
+
+@app.get("/bills", response_model=List[Bill])
+def list_bills(pid: Optional[int] = None):
+    with session() as s:
+        stmt = select(Bill)
+        if pid: stmt = stmt.where(Bill.patient_id == pid)
+        return s.exec(stmt.order_by(Bill.issued_at.desc())).all()
+
+# ------------------ CLI ------------------
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--init-db", action="store_true")
+    parser.add_argument("--seed", action="store_true")
+    args = parser.parse_args()
+    if args.init_db: init_db(); print("DB ready.")
+    if args.seed: init_db(); seed(); print("Sample data added.")
+
